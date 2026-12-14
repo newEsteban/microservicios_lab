@@ -1,0 +1,101 @@
+name: microservicios-lab
+
+# Postgres NO se levanta aquí: se reutiliza el contenedor existente (teslodb)
+# uniéndose a su red Docker como red externa.
+
+
+services:
+  # ------------------------------------------------------------------ gateway
+  gateway:
+    image: traefik:v3
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=microservicios-lab_backend
+      - --entrypoints.web.address=:80
+      - --api.dashboard=true
+      - --api.insecure=true          # SOLO LAB: dashboard sin auth en :8081
+      - --accesslog=true
+      - --ping=true
+    ports:
+      - "8000:80"      # API pública:   http://localhost:8000/api/...
+      - "8081:8080"    # Dashboard:     http://localhost:8081
+    volumes:
+      # Traefik lee los labels de los contenedores. El socket da control total de
+      # Docker: aceptable en local, en producción usa un docker-socket-proxy.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [backend]
+
+  # ------------------------------------------------------------------ broker
+  nats:
+    image: nats:2.10-alpine
+    command: ["-m", "8222"]          # monitoreo HTTP: http://localhost:8222
+    ports:
+      - "8222:8222"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [backend]
+
+  # ------------------------------------------------------------------ NestJS
+  users-service:
+    build: ./users-service
+    environment:
+      PORT: "3000"
+      DATABASE_URL: "postgres://users_svc:${USERS_DB_PASSWORD}@${PG_HOST:-teslodb}:5432/microservicios_lab?sslmode=disable"
+      NATS_URL: nats://nats:4222
+    depends_on:
+      nats: { condition: service_healthy }
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.users.rule=PathPrefix(`/api/users`)
+      - traefik.http.routers.users.middlewares=strip-api
+      - traefik.http.services.users.loadbalancer.server.port=3000
+    networks: [backend, pgnet]
+
+  # ------------------------------------------------------------------ Go
+  catalog-service:
+    build: ./catalog-service
+    environment:
+      PORT: "8080"
+      DATABASE_URL: "postgres://catalog_svc:${CATALOG_DB_PASSWORD}@${PG_HOST:-teslodb}:5432/microservicios_lab?sslmode=disable"
+      NATS_URL: nats://nats:4222
+    depends_on:
+      nats: { condition: service_healthy }
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.catalog.rule=PathPrefix(`/api/products`)
+      - traefik.http.routers.catalog.middlewares=strip-api
+      - traefik.http.services.catalog.loadbalancer.server.port=8080
+      # middleware compartido: /api/products/1 -> /products/1
+      - traefik.http.middlewares.strip-api.stripprefix.prefixes=/api
+    networks: [backend, pgnet]
+
+  # ------------------------------------------------------------------ Rust
+  orders-service:
+    build: ./orders-service
+    environment:
+      PORT: "8080"
+      RUST_LOG: info
+      DATABASE_URL: "postgres://orders_svc:${ORDERS_DB_PASSWORD}@${PG_HOST:-teslodb}:5432/microservicios_lab?sslmode=disable"
+      NATS_URL: nats://nats:4222
+      USERS_URL: http://users-service:3000
+      CATALOG_URL: http://catalog-service:8080
+    depends_on:
+      nats: { condition: service_healthy }
+      users-service: { condition: service_healthy }
+      catalog-service: { condition: service_healthy }
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.orders.rule=PathPrefix(`/api/orders`)
+      - traefik.http.routers.orders.middlewares=strip-api
+      - traefik.http.services.orders.loadbalancer.server.port=8080
+    networks: [backend, pgnet]
+
+networks:
+  backend: {}
+  pgnet:
+    external: true
+    name: ${PG_NETWORK:-teslo-shop_default}
